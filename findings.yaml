@@ -41,22 +41,22 @@ tracking:
   experiment_name: "MP076_ATM_Cash_Demand"
   best_run_id: "ecd890a3cd0c4295a11741cf8f3eac64"        # the MLflow run id of your v1 model
   registered_model_name: "mp076_atm_demand"
-  champion_version: 1
+  champion_version: 2
 
 monitoring:
   psi:                     # cleaned train.csv vs later.csv, 10 bins
-    nearby_shops: null
-    days_to_salary: null
-    footfall_index: null
-    distance_to_market_km: null
-    avg_ticket_rs: null
-    other_atms_1km: null
-  most_drifted_feature: null
+    nearby_shops: 0.073
+    days_to_salary: 0.0508
+    footfall_index: 0.0395
+    distance_to_market_km: 0.0235
+    avg_ticket_rs: 0.0797
+    other_atms_1km: 3.2055
+  most_drifted_feature: other_atms_1km
   mae_by_group:            # v1 on later.csv, per value of area
-    'Market': null
-    'Residential': null
-    'Highway': null
-  worst_served_group: null
-  mae_v1_on_check: null    # v1 on the last 30% of later.csv (by date)
-  mae_v2_on_check: null    # v2 on the same rows
-  decision: null           # promote or keep
+    'Market': 50.9559
+    'Residential': 107.0701
+    'Highway': 46.2599
+  worst_served_group: Residential
+  mae_v1_on_check: 79.7732    # v1 on the last 30% of later.csv (by date)
+  mae_v2_on_check: 66.3353    # v2 on the same rows
+  decision: promote           # promote or keep
