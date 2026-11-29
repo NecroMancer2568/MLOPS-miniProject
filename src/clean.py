@@ -1,9 +1,11 @@
 """
 src/clean.py
 
-Data cleaning and preprocessing routines for MP076 (ATM Cash Demand - Nagpur).
-Handles sentinel values (-999), unit mixup (Market x1000), and target typos (>1000 /10).
-Provides scikit-learn ColumnTransformer for standard tabular preprocessing.
+Robust data sanitation and preprocessing pipelines for MP076 (ATM Cash Demand - Nagpur).
+Addresses the three validated dataset defects identified during the exploratory audit:
+1. Sentinel Value: Replaces placeholder -999 in nearby_shops with median of valid counts.
+2. Unit Inconsistency: Scales avg_ticket_rs recorded in thousand rupees back to rupees (x1000).
+3. Target Typos: Corrects order-of-magnitude keying errors in withdrawal_thousand_rs (>1000 divided by 10).
 """
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,26 +21,29 @@ def clean_nearby_shops(
     imputed_value: Optional[float] = None,
 ) -> Tuple[pd.DataFrame, float]:
     """
-    Clean sentinel value (-999) in nearby_shops.
-    If imputed_value is not provided, computes median of valid entries (>= 0).
+    Sanitize nearby_shops by replacing missing sentinel codes (-999).
+    Uses the rounded median of non-negative valid observations if imputed_value is None.
     """
-    df = df.copy()
-    if "nearby_shops" not in df.columns:
-        return df, imputed_value or 0.0
+    cleaned = df.copy()
+    col = "nearby_shops"
+    if col not in cleaned.columns:
+        return cleaned, (imputed_value if imputed_value is not None else 0.0)
 
-    valid_mask = df["nearby_shops"] >= 0
+    # Compute baseline median on valid observed values (non-sentinel)
+    is_valid = cleaned[col] >= 0
     if imputed_value is None:
-        if valid_mask.any():
-            imputed_value = float(np.round(df.loc[valid_mask, "nearby_shops"].median()))
+        if is_valid.any():
+            imputed_value = float(np.round(cleaned.loc[is_valid, col].median()))
         else:
             imputed_value = 0.0
 
-    invalid_mask = df["nearby_shops"] == sentinel
-    if invalid_mask.any():
-        df.loc[invalid_mask, "nearby_shops"] = int(imputed_value)
+    # Impute sentinel locations
+    has_sentinel = cleaned[col] == sentinel
+    if has_sentinel.any():
+        cleaned.loc[has_sentinel, col] = int(imputed_value)
 
-    df["nearby_shops"] = df["nearby_shops"].astype(np.int64)
-    return df, imputed_value
+    cleaned[col] = cleaned[col].astype(np.int64)
+    return cleaned, imputed_value
 
 
 def clean_avg_ticket(
@@ -47,21 +52,23 @@ def clean_avg_ticket(
     factor: float = 1000.0,
 ) -> pd.DataFrame:
     """
-    Clean unit mixup in avg_ticket_rs.
-    Rows with avg_ticket_rs < threshold were recorded in thousand rupees; scale by factor.
+    Rectify unit mismatch in avg_ticket_rs.
+    Observations in thousand-rupee scale (values < threshold) are converted to rupees.
     """
-    df = df.copy()
-    if "avg_ticket_rs" not in df.columns:
-        return df
+    cleaned = df.copy()
+    col = "avg_ticket_rs"
+    if col not in cleaned.columns:
+        return cleaned
 
-    small_mask = df["avg_ticket_rs"] < threshold
-    if small_mask.any():
-        df.loc[small_mask, "avg_ticket_rs"] = (
-            df.loc[small_mask, "avg_ticket_rs"] * factor
+    # Rows with ticket size < 100 were typed in thousands (e.g. 2.74 instead of 2740)
+    thousand_scale_mask = cleaned[col] < threshold
+    if thousand_scale_mask.any():
+        cleaned.loc[thousand_scale_mask, col] = (
+            cleaned.loc[thousand_scale_mask, col] * factor
         ).round()
 
-    df["avg_ticket_rs"] = df["avg_ticket_rs"].astype(np.int64)
-    return df
+    cleaned[col] = cleaned[col].astype(np.int64)
+    return cleaned
 
 
 def clean_target_typos(
@@ -71,18 +78,20 @@ def clean_target_typos(
     divisor: float = 10.0,
 ) -> pd.DataFrame:
     """
-    Clean target typos (extra zero / 10x error).
-    Values > threshold are divided by divisor.
+    Rectify data entry typographical errors where target was entered with an extra trailing zero.
+    Withdrawals above threshold (>1000 thousand rs) are divided by divisor (10.0).
     """
-    df = df.copy()
-    if target_col not in df.columns:
-        return df
+    cleaned = df.copy()
+    if target_col not in cleaned.columns:
+        return cleaned
 
-    typo_mask = df[target_col] > threshold
-    if typo_mask.any():
-        df.loc[typo_mask, target_col] = (df.loc[typo_mask, target_col] / divisor).round(1)
+    excess_mask = cleaned[target_col] > threshold
+    if excess_mask.any():
+        cleaned.loc[excess_mask, target_col] = (
+            cleaned.loc[excess_mask, target_col] / divisor
+        ).round(1)
 
-    return df
+    return cleaned
 
 
 def clean_data(
@@ -91,27 +100,38 @@ def clean_data(
     imputed_nearby_shops: Optional[float] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
-    End-to-end cleaning for training or evaluation datasets.
-    Returns cleaned DataFrame and metadata dictionary with fitted parameters.
+    Execute full multi-stage cleaning pipeline on a raw dataframe.
+    
+    Parameters:
+        df: Input raw DataFrame.
+        is_train: Whether dataset contains target labels to sanitize.
+        imputed_nearby_shops: Pre-computed imputation value (for validation/holdout sets).
+        
+    Returns:
+        Tuple of (cleaned_df, metadata_dict).
     """
-    df = df.copy()
+    df_clean = df.copy()
 
-    # 1. Clean nearby_shops
-    df, fitted_impute = clean_nearby_shops(
-        df, sentinel=-999, imputed_value=imputed_nearby_shops
+    # Step 1: Sentinel value remediation
+    df_clean, fill_val = clean_nearby_shops(
+        df_clean, sentinel=-999, imputed_value=imputed_nearby_shops
     )
 
-    # 2. Clean avg_ticket_rs
-    df = clean_avg_ticket(df, threshold=100.0, factor=1000.0)
+    # Step 2: Unit conversion for ticket size
+    df_clean = clean_avg_ticket(df_clean, threshold=100.0, factor=1000.0)
 
-    # 3. Clean target typos if target is present
-    if is_train and "withdrawal_thousand_rs" in df.columns:
-        df = clean_target_typos(df, target_col="withdrawal_thousand_rs", threshold=1000.0, divisor=10.0)
+    # Step 3: Target typo correction (only applied to labeled training splits)
+    if is_train and "withdrawal_thousand_rs" in df_clean.columns:
+        df_clean = clean_target_typos(
+            df_clean, target_col="withdrawal_thousand_rs", threshold=1000.0, divisor=10.0
+        )
 
-    metadata = {
-        "imputed_nearby_shops": fitted_impute,
+    pipeline_metadata = {
+        "imputed_nearby_shops": fill_val,
+        "record_count": len(df_clean),
     }
-    return df, metadata
+
+    return df_clean, pipeline_metadata
 
 
 def build_preprocessor(
@@ -119,18 +139,17 @@ def build_preprocessor(
     categorical_features: List[str],
 ) -> ColumnTransformer:
     """
-    Build scikit-learn ColumnTransformer for standard tabular preprocessing.
-    Numeric: StandardScaler.
-    Categorical: OneHotEncoder (handle_unknown='ignore').
+    Construct an end-to-end scikit-learn ColumnTransformer for model consumption.
+    Applies StandardScaler to continuous signals and OneHotEncoder to categorical features.
     """
-    numeric_transformer = StandardScaler()
-    categorical_transformer = OneHotEncoder(handle_unknown="ignore", drop="first")
+    scaler_step = StandardScaler()
+    encoder_step = OneHotEncoder(handle_unknown="ignore", drop="first")
 
-    preprocessor = ColumnTransformer(
+    transformer = ColumnTransformer(
         transformers=[
-            ("num", numeric_transformer, numeric_features),
-            ("cat", categorical_transformer, categorical_features),
+            ("num_scaler", scaler_step, numeric_features),
+            ("cat_encoder", encoder_step, categorical_features),
         ],
         remainder="drop",
     )
-    return preprocessor
+    return transformer

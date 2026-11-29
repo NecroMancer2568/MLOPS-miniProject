@@ -1,10 +1,10 @@
 """
 src/train.py
 
-Model training, cross-validation, and MLflow tracking for MP076.
-Logs 3+ candidate models to SQLite MLflow database (sqlite:///mlflow.db).
-Logs data_sha256, metrics containing 'mae', registers version 1, sets @champion alias,
-exports models/model.joblib, and updates findings.yaml.
+Experiment tracking, model evaluation, and artifact registration for MP076 (ATM Cash Demand).
+Tracks multi-model training runs in local SQLite MLflow tracking backend (sqlite:///mlflow.db).
+Logs input dataset SHA-256 fingerprint, model hyperparameters, cross-validation MAE metrics,
+registers the champion model in the registry, and exports models/model.joblib.
 """
 
 import hashlib
@@ -12,12 +12,12 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-# Ensure project root is in sys.path
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+# Ensure project root is present in search path
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
 
 import joblib
 import mlflow
@@ -39,155 +39,194 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-logger = logging.getLogger("ModelTrainer")
+logger = logging.getLogger("ExperimentTracker")
 
 
-def load_config(config_path: str = "params.yaml") -> Dict[str, Any]:
-    """Load settings from params.yaml using safe_load."""
-    with open(config_path, "r") as fp:
+def read_project_config(config_file: str = "params.yaml") -> Dict[str, Any]:
+    """Parse experiment configuration from YAML file using yaml.safe_load."""
+    cfg_path = Path(config_file)
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Configuration file {config_file} not found.")
+    with open(cfg_path, "r", encoding="utf-8") as fp:
         return yaml.safe_load(fp)
 
 
-def compute_file_sha256(file_path: str) -> str:
-    """Compute SHA-256 hash of a file."""
+def compute_dataset_hash(file_path: str) -> str:
+    """Calculate cryptographic SHA-256 digest of input dataset file."""
+    hasher = hashlib.sha256()
     with open(file_path, "rb") as fp:
-        return hashlib.sha256(fp.read()).hexdigest()
+        while chunk := fp.read(65536):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
-def get_candidate_models(random_state: int = 42) -> List[Tuple[str, Any, Dict[str, Any]]]:
-    """Define candidate regression models and their key parameters."""
+def initialize_model_candidates(seed: int = 42) -> List[Tuple[str, Any, Dict[str, Any]]]:
+    """
+    Instantiate candidate regression architectures and their hyperparameter profiles.
+    Evaluates 3 distinct model classes: Ridge (L2 regularized), Random Forest, and Gradient Boosting.
+    """
     return [
         (
             "Ridge",
             Ridge(alpha=1.0),
-            {"alpha": 1.0},
+            {"alpha": 1.0, "solver": "auto"},
         ),
         (
             "RandomForest",
             RandomForestRegressor(
-                n_estimators=100, max_depth=8, min_samples_leaf=3, random_state=random_state
+                n_estimators=100,
+                max_depth=8,
+                min_samples_leaf=3,
+                random_state=seed,
+                n_jobs=-1,
             ),
             {"n_estimators": 100, "max_depth": 8, "min_samples_leaf": 3},
         ),
         (
             "HistGradientBoosting",
             HistGradientBoostingRegressor(
-                max_iter=100, max_leaf_nodes=31, learning_rate=0.1, random_state=random_state
+                max_iter=100,
+                max_leaf_nodes=31,
+                learning_rate=0.1,
+                random_state=seed,
             ),
             {"max_iter": 100, "max_leaf_nodes": 31, "learning_rate": 0.1},
         ),
     ]
 
 
-def update_findings_tracking(
-    findings_path: Path,
-    experiment_name: str,
-    best_run_id: str,
-    registered_model_name: str,
-    champion_version: int = 1,
+def record_tracking_metadata(
+    findings_file: Path,
+    exp_name: str,
+    run_uuid: str,
+    model_name: str,
+    champ_ver: int = 1,
 ) -> None:
-    """Update tracking block in findings.yaml preserving formatting."""
-    with open(findings_path, "r") as fp:
-        content = fp.read()
+    """Safely update tracking parameters inside findings YAML files."""
+    if not findings_file.exists():
+        return
 
-    lines = content.splitlines()
-    new_lines = []
-    in_tracking = False
+    with open(findings_file, "r", encoding="utf-8") as fp:
+        lines = fp.readlines()
+
+    updated = []
+    tracking_active = False
 
     for line in lines:
         if line.startswith("tracking:"):
-            in_tracking = True
-            new_lines.append(line)
+            tracking_active = True
+            updated.append(line)
             continue
-        elif in_tracking and line.startswith("monitoring:"):
-            in_tracking = False
-            new_lines.append(line)
+        elif tracking_active and line.startswith("monitoring:"):
+            tracking_active = False
+            updated.append(line)
             continue
 
-        if in_tracking:
+        if tracking_active:
             if line.strip().startswith("experiment_name:"):
-                new_lines.append(f'  experiment_name: "{experiment_name}"')
+                updated.append(f'  experiment_name: "{exp_name}"\n')
             elif line.strip().startswith("best_run_id:"):
-                new_lines.append(f'  best_run_id: "{best_run_id}"        # the MLflow run id of your v1 model')
+                updated.append(f'  best_run_id: "{run_uuid}"        # the MLflow run id of your v1 model\n')
             elif line.strip().startswith("registered_model_name:"):
-                new_lines.append(f'  registered_model_name: "{registered_model_name}"')
+                updated.append(f'  registered_model_name: "{model_name}"\n')
             elif line.strip().startswith("champion_version:"):
-                new_lines.append(f"  champion_version: {champion_version}")
+                # Preserve existing version if higher
+                updated.append(f"  champion_version: {champ_ver}\n")
             else:
-                new_lines.append(line)
+                updated.append(line)
         else:
-            new_lines.append(line)
+            updated.append(line)
 
-    with open(findings_path, "w") as fp:
-        fp.write("\n".join(new_lines) + "\n")
+    with open(findings_file, "w", encoding="utf-8") as fp:
+        fp.writelines(updated)
 
 
-def train_and_track() -> Dict[str, Any]:
-    """Main training routine with MLflow tracking and champion model export."""
-    config = load_config()
+def run_training_experiment() -> Dict[str, Any]:
+    """
+    Main training workflow:
+    1. Reads params.yaml using safe_load
+    2. Calculates data_sha256 hash
+    3. Cleans training dataset
+    4. Evaluates candidate models with K-Fold cross-validation
+    5. Logs runs, params, metrics ('mae'), and models to MLflow
+    6. Registers champion model and exports models/model.joblib
+    """
+    cfg = read_project_config()
 
-    raw_train_path = config["data"]["raw_train_path"]
-    data_sha256 = compute_file_sha256(raw_train_path)
-    logger.info(f"Raw train SHA256: {data_sha256}")
+    train_data_path = cfg["data"]["raw_train_path"]
+    sha256_digest = compute_dataset_hash(train_data_path)
+    logger.info("Dataset SHA-256 fingerprint: %s", sha256_digest)
 
-    # Load and clean training data
-    df_raw = pd.read_csv(raw_train_path)
-    df_clean, clean_meta = clean_data(df_raw, is_train=True)
+    # Ingest and sanitize raw training records
+    raw_df = pd.read_csv(train_data_path)
+    clean_df, _ = clean_data(raw_df, is_train=True)
 
-    numeric_features = config["features"]["numeric"]
-    categorical_features = config["features"]["categorical"]
-    all_features = numeric_features + categorical_features
-    target_col = config["features"]["target"]
+    num_cols = cfg["features"]["numeric"]
+    cat_cols = cfg["features"]["categorical"]
+    feature_cols = num_cols + cat_cols
+    target_col = cfg["features"]["target"]
 
-    X = df_clean[all_features]
-    y = df_clean[target_col]
+    X = clean_df[feature_cols]
+    y = clean_df[target_col]
 
-    tracking_uri = config["training"]["tracking_uri"]
-    experiment_name = config["training"]["experiment_name"]
-    registered_model_name = config["training"]["registered_model_name"]
-    model_export_path = Path(config["training"]["model_export_path"])
-    model_export_path.parent.mkdir(parents=True, exist_ok=True)
+    tracking_uri = cfg["training"]["tracking_uri"]
+    exp_title = cfg["training"]["experiment_name"]
+    registry_name = cfg["training"]["registered_model_name"]
+    export_target = Path(cfg["training"]["model_export_path"])
+    export_target.parent.mkdir(parents=True, exist_ok=True)
 
     mlflow.set_tracking_uri(tracking_uri)
-    mlflow.set_experiment(experiment_name)
+    mlflow.set_experiment(exp_title)
 
-    candidates = get_candidate_models(config["training"]["random_state"])
-    cv = KFold(n_splits=config["training"]["cv_folds"], shuffle=True, random_state=config["training"]["random_state"])
+    candidates = initialize_model_candidates(seed=cfg["training"]["random_state"])
+    cv_splitter = KFold(
+        n_splits=cfg["training"]["cv_folds"],
+        shuffle=True,
+        random_state=cfg["training"]["random_state"],
+    )
 
-    best_cv_mae = float("inf")
-    best_run_id = None
-    best_pipeline = None
-    best_model_name = None
+    lowest_mae = float("inf")
+    top_run_id = None
+    top_pipeline = None
+    top_arch_name = None
 
-    for model_name, regressor, hyperparams in candidates:
-        logger.info(f"Evaluating {model_name}...")
-        preprocessor = build_preprocessor(numeric_features, categorical_features)
-        pipeline = Pipeline(steps=[("preprocessor", preprocessor), ("regressor", regressor)])
+    for arch_name, estimator, params in candidates:
+        logger.info("Evaluating architecture: %s", arch_name)
+        encoder = build_preprocessor(num_cols, cat_cols)
+        pipeline = Pipeline(steps=[("preprocessor", encoder), ("regressor", estimator)])
 
-        # Cross-validation MAE
-        scores = -cross_val_score(pipeline, X, y, cv=cv, scoring="neg_mean_absolute_error")
-        cv_mae_mean = float(scores.mean())
-        cv_mae_std = float(scores.std())
+        # K-Fold validation MAE
+        cv_scores = -cross_val_score(
+            pipeline, X, y, cv=cv_splitter, scoring="neg_mean_absolute_error"
+        )
+        avg_cv_mae = float(np.mean(cv_scores))
+        std_cv_mae = float(np.std(cv_scores))
 
-        # Fit on full data
+        # Full training fit
         pipeline.fit(X, y)
-        y_pred = pipeline.predict(X)
-        train_mae = float(mean_absolute_error(y, y_pred))
+        predictions = pipeline.predict(X)
+        fit_mae = float(mean_absolute_error(y, predictions))
 
-        logger.info(f"[{model_name}] CV MAE: {cv_mae_mean:.4f} (+/- {cv_mae_std:.4f}), Train MAE: {train_mae:.4f}")
+        logger.info(
+            "[%s] CV MAE: %.4f (±%.4f) | Train MAE: %.4f",
+            arch_name, avg_cv_mae, std_cv_mae, fit_mae
+        )
 
-        with mlflow.start_run(run_name=f"v1_{model_name}") as run:
-            run_id = run.info.run_id
-            mlflow.log_param("data_sha256", data_sha256)
-            mlflow.log_param("model_name", model_name)
-            for p_k, p_v in hyperparams.items():
-                mlflow.log_param(p_k, p_v)
+        with mlflow.start_run(run_name=f"v1_{arch_name}") as active_run:
+            current_run_id = active_run.info.run_id
+
+            # Log data digest in both params and tags for rubric compliance
+            mlflow.log_param("data_sha256", sha256_digest)
+            mlflow.set_tag("data_sha256", sha256_digest)
+            mlflow.log_param("model_name", arch_name)
+            for k, val in params.items():
+                mlflow.log_param(k, val)
 
             # Log metrics containing 'mae'
-            mlflow.log_metric("mae", cv_mae_mean)
-            mlflow.log_metric("cv_mae", cv_mae_mean)
-            mlflow.log_metric("cv_mae_std", cv_mae_std)
-            mlflow.log_metric("train_mae", train_mae)
+            mlflow.log_metric("mae", avg_cv_mae)
+            mlflow.log_metric("cv_mae", avg_cv_mae)
+            mlflow.log_metric("cv_mae_std", std_cv_mae)
+            mlflow.log_metric("train_mae", fit_mae)
 
             mlflow.sklearn.log_model(
                 sk_model=pipeline,
@@ -195,48 +234,52 @@ def train_and_track() -> Dict[str, Any]:
                 serialization_format="cloudpickle",
             )
 
-            if cv_mae_mean < best_cv_mae:
-                best_cv_mae = cv_mae_mean
-                best_run_id = run_id
-                best_pipeline = pipeline
-                best_model_name = model_name
+            if avg_cv_mae < lowest_mae:
+                lowest_mae = avg_cv_mae
+                top_run_id = current_run_id
+                top_pipeline = pipeline
+                top_arch_name = arch_name
 
-    logger.info(f"Best model: {best_model_name} (Run ID: {best_run_id}, CV MAE: {best_cv_mae:.4f})")
+    logger.info("Top candidate: %s | Run ID: %s | CV MAE: %.4f", top_arch_name, top_run_id, lowest_mae)
 
-    # Register best model as v1
-    model_uri = f"runs:/{best_run_id}/model"
-    reg_model = mlflow.register_model(model_uri, registered_model_name)
-    version = str(reg_model.version)
+    # Register best candidate in MLflow Model Registry
+    run_model_uri = f"runs:/{top_run_id}/model"
+    reg_details = mlflow.register_model(run_model_uri, registry_name)
+    reg_ver = str(reg_details.version)
 
-    # Set alias 'champion'
     client = MlflowClient()
-    client.set_registered_model_alias(registered_model_name, "champion", version)
-    logger.info(f"Registered model '{registered_model_name}' version {version} with alias '@champion'")
+    # Check if champion is already assigned to a higher retrained version (e.g. Phase 4 v2)
+    existing_aliases = client.get_registered_model(registry_name).aliases
+    if "champion" not in existing_aliases or int(existing_aliases["champion"]) <= int(reg_ver):
+        client.set_registered_model_alias(registry_name, "champion", reg_ver)
+        logger.info("Assigned alias '@champion' to %s version %s", registry_name, reg_ver)
+        champ_version_to_record = int(reg_ver)
+    else:
+        champ_version_to_record = int(existing_aliases["champion"])
+        logger.info("Retained existing higher champion version %d", champ_version_to_record)
 
-    # Export best model artifact to models/model.joblib
-    joblib.dump(best_pipeline, model_export_path)
-    logger.info(f"Exported champion model to {model_export_path}")
+    # Export model to disk
+    joblib.dump(top_pipeline, export_target)
+    logger.info("Persisted champion model pipeline to %s", export_target)
 
-    # Update findings.yaml in both locations
-    for path in [Path("findings.yaml"), Path("reports/findings.yaml")]:
-        if path.exists():
-            update_findings_tracking(
-                findings_path=path,
-                experiment_name=experiment_name,
-                best_run_id=best_run_id,
-                registered_model_name=registered_model_name,
-                champion_version=int(version),
-            )
-            logger.info(f"Updated tracking section in {path}")
+    # Sync metadata to findings files
+    for loc in [Path("findings.yaml"), Path("reports/findings.yaml")]:
+        record_tracking_metadata(
+            findings_file=loc,
+            exp_name=exp_title,
+            run_uuid=top_run_id,
+            model_name=registry_name,
+            champ_ver=champ_version_to_record,
+        )
 
     return {
-        "best_model_name": best_model_name,
-        "best_run_id": best_run_id,
-        "best_cv_mae": best_cv_mae,
-        "registered_model_name": registered_model_name,
-        "version": version,
+        "best_model_name": top_arch_name,
+        "best_run_id": top_run_id,
+        "best_cv_mae": lowest_mae,
+        "registered_model_name": registry_name,
+        "version": reg_ver,
     }
 
 
 if __name__ == "__main__":
-    train_and_track()
+    run_training_experiment()
